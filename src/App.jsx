@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AUDIO_BUCKET, hasSupabase, supabase } from './supabase.js'
+import { AUDIO_BUCKET, hasSupabase, isStorageUrl, supabase } from './supabase.js'
 
 const CACHE_KEY = 'music-player:tracks'
+const AUDIO_CACHE = 'audio-files'
 
 function readCache() {
   try {
@@ -27,6 +28,12 @@ function formatTime(seconds) {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
+async function cacheHas(url) {
+  if (!('caches' in window)) return false
+  const cache = await caches.open(AUDIO_CACHE)
+  return Boolean(await cache.match(url))
+}
+
 export default function App() {
   const [tracks, setTracks] = useState(readCache)
   const [currentId, setCurrentId] = useState(null)
@@ -37,6 +44,8 @@ export default function App() {
   const [online, setOnline] = useState(navigator.onLine)
   const [status, setStatus] = useState('')
   const [loading, setLoading] = useState(false)
+  const [savingId, setSavingId] = useState(null)
+  const [saved, setSaved] = useState({})
   const [showForm, setShowForm] = useState(false)
 
   const [title, setTitle] = useState('')
@@ -46,6 +55,14 @@ export default function App() {
 
   const audioRef = useRef(null)
   const current = useMemo(() => tracks.find((t) => t.id === currentId) || null, [tracks, currentId])
+
+  const refreshSaved = useCallback(async (list) => {
+    const map = {}
+    for (const track of list) {
+      map[track.id] = await cacheHas(track.url)
+    }
+    setSaved(map)
+  }, [])
 
   const loadTracks = useCallback(async () => {
     if (!hasSupabase) {
@@ -64,9 +81,10 @@ export default function App() {
       setTracks(data || [])
       writeCache(data || [])
       setStatus('')
+      refreshSaved(data || [])
     }
     setLoading(false)
-  }, [])
+  }, [refreshSaved])
 
   useEffect(() => {
     loadTracks()
@@ -100,10 +118,13 @@ export default function App() {
       setCurrentId(track.id)
       setProgress(0)
       setDuration(0)
+      // Tracks in our storage allow CORS, so cache slices can be served offline.
+      if (isStorageUrl(track.url)) audio.crossOrigin = 'anonymous'
+      else audio.removeAttribute('crossorigin')
       audio.src = track.url
       audio.play().catch(() => {
         setPlaying(false)
-        setStatus('This track could not play. It may not be cached for offline use.')
+        setStatus('This track could not play. Save it for offline use first if you have no network.')
       })
     } else if (audio.paused) {
       audio.play().catch(() => setPlaying(false))
@@ -127,6 +148,34 @@ export default function App() {
     const value = Number(event.target.value)
     audio.currentTime = (value / 100) * audio.duration
     setProgress(value)
+  }
+
+  async function saveOffline(track) {
+    if (!('caches' in window)) {
+      setStatus('This browser cannot store tracks offline.')
+      return
+    }
+    setSavingId(track.id)
+    try {
+      const response = await fetch(track.url, { mode: 'cors' })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const cache = await caches.open(AUDIO_CACHE)
+      await cache.put(track.url, response)
+      setSaved((map) => ({ ...map, [track.id]: true }))
+      setStatus(`Saved "${track.title}" for offline use.`)
+    } catch (error) {
+      setStatus(`Could not save "${track.title}": ${error.message}`)
+    } finally {
+      setSavingId(null)
+    }
+  }
+
+  async function removeOffline(track) {
+    if (!('caches' in window)) return
+    const cache = await caches.open(AUDIO_CACHE)
+    await cache.delete(track.url)
+    setSaved((map) => ({ ...map, [track.id]: false }))
+    setStatus(`Removed the offline copy of "${track.title}".`)
   }
 
   async function addTrack(event) {
@@ -233,11 +282,7 @@ export default function App() {
           </label>
           <label>
             Audio file
-            <input
-              type="file"
-              accept="audio/*"
-              onChange={(e) => setFile(e.target.files?.[0] || null)}
-            />
+            <input type="file" accept="audio/*" onChange={(e) => setFile(e.target.files?.[0] || null)} />
           </label>
           <label>
             Or a link
@@ -268,8 +313,21 @@ export default function App() {
               <span className="play-dot">{track.id === currentId && playing ? '❚❚' : '▶'}</span>
               <span className="meta">
                 <strong>{track.title}</strong>
-                <small>{track.artist || 'Unknown artist'}</small>
+                <small>
+                  {track.artist || 'Unknown artist'}
+                  {saved[track.id] ? ' · saved offline' : ''}
+                </small>
               </span>
+              <button
+                className="ghost small"
+                disabled={savingId === track.id}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  saved[track.id] ? removeOffline(track) : saveOffline(track)
+                }}
+              >
+                {savingId === track.id ? 'Saving...' : saved[track.id] ? 'Unsave' : 'Save offline'}
+              </button>
               <button
                 className="ghost small"
                 onClick={(e) => {
